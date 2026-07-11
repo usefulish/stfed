@@ -73,9 +73,29 @@ impl Default for Config {
 
 /// Folder hooks configurations
 #[derive(Debug, serde::Deserialize)]
+#[serde(from = "RawFolderConfig")]
 pub(crate) struct FolderConfig {
     /// Hooks array
     pub hooks: Vec<FolderHook>,
+}
+
+/// Folder hooks configurations as deserialized, before hook indexes are assigned
+#[derive(serde::Deserialize)]
+struct RawFolderConfig {
+    /// Hooks array
+    hooks: Vec<FolderHook>,
+}
+
+impl From<RawFolderConfig> for FolderConfig {
+    fn from(raw: RawFolderConfig) -> Self {
+        let mut hooks = raw.hooks;
+        // Assign hook indexes here so that every deserialization path gets unique
+        // ones, they identify each hook at runtime
+        for (index, hook) in hooks.iter_mut().enumerate() {
+            hook.index = index;
+        }
+        Self { hooks }
+    }
 }
 
 /// Path string with ~ replaced, and canonicalized
@@ -201,21 +221,11 @@ pub(crate) fn parse() -> anyhow::Result<(Config, FolderConfig)> {
 
     let toml_data = fs::read_to_string(hooks_filepath)?;
     log::trace!("Hooks data: {:?}", toml_data);
-    let hooks = parse_hooks(&toml_data)?;
+    let hooks = toml::from_str(&toml_data)?;
 
     log::trace!("Hooks: {:?}", hooks);
 
     Ok((config, hooks))
-}
-
-/// Parse hooks configuration from TOML data
-fn parse_hooks(toml_data: &str) -> anyhow::Result<FolderConfig> {
-    let mut hooks: FolderConfig = toml::from_str(toml_data)?;
-    // Assign hook indexes, they identify each hook at runtime
-    for (index, hook) in hooks.hooks.iter_mut().enumerate() {
-        hook.index = index;
-    }
-    Ok(hooks)
 }
 
 #[cfg(test)]
@@ -253,8 +263,8 @@ command = "cmd --arg value"
         );
     }
 
-    /// Parsed hooks get unique indexes, preserved when the hook is cloned,
-    /// so hook runtime identity is stable
+    /// Hooks get unique indexes on any deserialization path, preserved when the hook
+    /// is cloned, so hook runtime identity is stable
     #[test]
     fn parsed_hooks_have_unique_stable_indexes() {
         let toml_data = r#"
@@ -268,7 +278,7 @@ folder = "/"
 event = "folder_down_sync_done"
 command = "cmd2"
 "#;
-        let hooks = parse_hooks(toml_data).unwrap();
+        let hooks = toml::from_str::<FolderConfig>(toml_data).unwrap();
         assert_eq!(hooks.hooks[0].index, 0);
         assert_eq!(hooks.hooks[1].index, 1);
         assert_eq!(hooks.hooks[1].clone().index, 1);
