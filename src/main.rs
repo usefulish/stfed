@@ -6,6 +6,7 @@ use std::{
         HashSet,
     },
     io,
+    path::{Path, PathBuf},
     process::Child,
     rc::Rc,
     sync::{mpsc, Arc, LazyLock, Mutex},
@@ -39,7 +40,7 @@ type HookMap = HashMap<(config::FolderEvent, Rc<NormalizedPath>), Vec<config::Fo
 /// (typo in command path, resource exhaustion...) can not crash the daemon
 fn run_hook(
     hook: &config::FolderHook,
-    path: Option<&std::path::Path>,
+    path: Option<&Path>,
     folder: &NormalizedPath,
     reaper_tx: &mpsc::Sender<(hook::FolderHookId, Child)>,
     running_hooks: &Arc<Mutex<HashSet<hook::FolderHookId>>>,
@@ -49,17 +50,43 @@ fn run_hook(
     }
 }
 
+/// Resolve an event's folder path, or `None` if it does not resolve locally.
+/// Such a folder can never match a hook, because hook folders are resolved when
+/// parsing the configuration; this is normal when the local Syncthing instance
+/// has folders we have no hooks for, so only warn once per folder.
+fn normalize_event_folder(
+    folder: &Path,
+    unresolved_folders: &mut HashSet<PathBuf>,
+) -> Option<Rc<NormalizedPath>> {
+    match folder.try_into() {
+        Ok(normalized) => Some(Rc::new(normalized)),
+        Err(err) => {
+            if unresolved_folders.insert(folder.to_path_buf()) {
+                log::warn!(
+                    "Ignoring events for folder {:?}, its path does not resolve locally: {}",
+                    folder,
+                    err
+                );
+            }
+            None
+        }
+    }
+}
+
 /// Dispatch a single event to its matching hooks.
 /// Individual hook run errors are logged and do not interrupt dispatching.
 fn dispatch_event(
     event: &syncthing::Event,
     hooks_map: &HookMap,
+    unresolved_folders: &mut HashSet<PathBuf>,
     reaper_tx: &mpsc::Sender<(hook::FolderHookId, Child)>,
     running_hooks: &Arc<Mutex<HashSet<hook::FolderHookId>>>,
-) -> anyhow::Result<()> {
+) {
     match event {
         syncthing::Event::FileDownSyncDone { path, folder } => {
-            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
+            let Some(folder) = normalize_event_folder(folder, unresolved_folders) else {
+                return;
+            };
             for hook in hooks_map
                 .get(&(config::FolderEvent::FileDownSyncDone, Rc::clone(&folder)))
                 .unwrap_or(&vec![])
@@ -78,7 +105,9 @@ fn dispatch_event(
             }
         }
         syncthing::Event::FolderDownSyncDone { folder } => {
-            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
+            let Some(folder) = normalize_event_folder(folder, unresolved_folders) else {
+                return;
+            };
             for hook in hooks_map
                 .get(&(config::FolderEvent::FolderDownSyncDone, Rc::clone(&folder)))
                 .unwrap_or(&vec![])
@@ -87,7 +116,9 @@ fn dispatch_event(
             }
         }
         syncthing::Event::FileConflict { path, folder } => {
-            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
+            let Some(folder) = normalize_event_folder(folder, unresolved_folders) else {
+                return;
+            };
             for hook in hooks_map
                 .get(&(config::FolderEvent::FileConflict, Rc::clone(&folder)))
                 .unwrap_or(&vec![])
@@ -96,7 +127,6 @@ fn dispatch_event(
             }
         }
     }
-    Ok(())
 }
 
 fn main() -> anyhow::Result<()> {
@@ -136,6 +166,9 @@ fn main() -> anyhow::Result<()> {
     // Event cursor, persisted across reconnections so that events occurring while
     // disconnected are not lost
     let mut cursor: Option<u64> = None;
+
+    // Folders whose unresolvable path has already been warned about
+    let mut unresolved_folders: HashSet<PathBuf> = HashSet::new();
 
     loop {
         // Setup client
@@ -177,10 +210,13 @@ fn main() -> anyhow::Result<()> {
 
                     // Dispatch event, errors (unresolvable folder path, failing hook...)
                     // are logged and do not stop the event loop
-                    if let Err(err) = dispatch_event(event, &hooks_map, &reaper_tx, &running_hooks)
-                    {
-                        log::error!("Failed to dispatch event {:?}: {:#}", event, err);
-                    }
+                    dispatch_event(
+                        event,
+                        &hooks_map,
+                        &mut unresolved_folders,
+                        &reaper_tx,
+                        &running_hooks,
+                    );
                 }
                 cursor = events.cursor();
             }
@@ -258,7 +294,13 @@ mod tests {
             path: PathBuf::from("file.txt"),
             folder: folder_path,
         };
-        dispatch_event(&event, &hooks_map, &reaper_tx, &running_hooks).unwrap();
+        dispatch_event(
+            &event,
+            &hooks_map,
+            &mut HashSet::new(),
+            &reaper_tx,
+            &running_hooks,
+        );
 
         // Only the second hook spawned a process
         let (_hook_id, mut child) = reaper_rx.try_recv().unwrap();
@@ -270,10 +312,10 @@ mod tests {
         assert_eq!(running_hooks.lock().unwrap().len(), 1);
     }
 
-    /// An event folder path that does not resolve locally is an error, not a panic,
-    /// so the caller can log it and keep the event loop running
+    /// An event folder path that does not resolve locally is skipped (it can never
+    /// match a hook), remembering the folder so it is only warned about once
     #[test]
-    fn unresolvable_folder_path_is_an_error() {
+    fn unresolvable_folder_path_is_skipped() {
         let hooks_map = HookMap::new();
         let running_hooks = Arc::new(Mutex::new(HashSet::new()));
         let (reaper_tx, _reaper_rx) = mpsc::channel();
@@ -281,6 +323,24 @@ mod tests {
             path: PathBuf::from("file.txt"),
             folder: PathBuf::from("/nonexistent/stfed/folder"),
         };
-        assert!(dispatch_event(&event, &hooks_map, &reaper_tx, &running_hooks).is_err());
+        let mut unresolved_folders = HashSet::new();
+
+        dispatch_event(
+            &event,
+            &hooks_map,
+            &mut unresolved_folders,
+            &reaper_tx,
+            &running_hooks,
+        );
+        dispatch_event(
+            &event,
+            &hooks_map,
+            &mut unresolved_folders,
+            &reaper_tx,
+            &running_hooks,
+        );
+
+        assert_eq!(unresolved_folders.len(), 1);
+        assert!(unresolved_folders.contains(&PathBuf::from("/nonexistent/stfed/folder")));
     }
 }
