@@ -148,7 +148,13 @@ where
     D: serde::Deserializer<'de>,
 {
     let s = String::deserialize(deserializer)?;
-    shlex::split(&s).ok_or_else(|| serde::de::Error::custom(format!("Invalid command: {s:?}")))
+    let command = shlex::split(&s)
+        .ok_or_else(|| serde::de::Error::custom(format!("Invalid command: {s:?}")))?;
+    // Reject empty commands here, they would panic at hook run time
+    if command.is_empty() {
+        return Err(serde::de::Error::custom("Empty command"));
+    }
+    Ok(command)
 }
 
 /// Folder event kind
@@ -197,4 +203,40 @@ pub(crate) fn parse() -> anyhow::Result<(Config, FolderConfig)> {
     log::trace!("Hooks: {:?}", hooks);
 
     Ok((config, hooks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty hook command must be rejected when parsing the configuration,
+    /// instead of panicking when the hook runs
+    #[test]
+    fn empty_command_is_rejected_at_parse() {
+        let toml_data = r#"
+[[hooks]]
+folder = "/"
+event = "file_down_sync_done"
+command = ""
+"#;
+        let err = toml::from_str::<FolderConfig>(toml_data).unwrap_err();
+        assert!(err.to_string().contains("Empty command"), "{err}");
+    }
+
+    /// Control case: a valid hook parses
+    #[test]
+    fn valid_hook_command_parses() {
+        let toml_data = r#"
+[[hooks]]
+folder = "/"
+event = "file_down_sync_done"
+command = "cmd --arg value"
+"#;
+        let hooks = toml::from_str::<FolderConfig>(toml_data).unwrap();
+        assert_eq!(hooks.hooks.len(), 1);
+        assert_eq!(
+            hooks.hooks[0].command,
+            vec!["cmd".to_owned(), "--arg".to_owned(), "value".to_owned()]
+        );
+    }
 }
