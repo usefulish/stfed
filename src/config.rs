@@ -124,6 +124,9 @@ pub(crate) struct FolderHook {
     pub command: Vec<String>,
     /// Allow concurrent runs for the same hook
     pub allow_concurrent: Option<bool>,
+    /// Unique hook index, assigned at parse time, used to identify the hook at runtime
+    #[serde(skip)]
+    pub index: usize,
 }
 
 /// Deserialize filter into a glob matcher to validate glob expression
@@ -198,11 +201,21 @@ pub(crate) fn parse() -> anyhow::Result<(Config, FolderConfig)> {
 
     let toml_data = fs::read_to_string(hooks_filepath)?;
     log::trace!("Hooks data: {:?}", toml_data);
-    let hooks = toml::from_str(&toml_data)?;
+    let hooks = parse_hooks(&toml_data)?;
 
     log::trace!("Hooks: {:?}", hooks);
 
     Ok((config, hooks))
+}
+
+/// Parse hooks configuration from TOML data
+fn parse_hooks(toml_data: &str) -> anyhow::Result<FolderConfig> {
+    let mut hooks: FolderConfig = toml::from_str(toml_data)?;
+    // Assign hook indexes, they identify each hook at runtime
+    for (index, hook) in hooks.hooks.iter_mut().enumerate() {
+        hook.index = index;
+    }
+    Ok(hooks)
 }
 
 #[cfg(test)]
@@ -238,5 +251,26 @@ command = "cmd --arg value"
             hooks.hooks[0].command,
             vec!["cmd".to_owned(), "--arg".to_owned(), "value".to_owned()]
         );
+    }
+
+    /// Parsed hooks get unique indexes, preserved when the hook is cloned,
+    /// so hook runtime identity is stable
+    #[test]
+    fn parsed_hooks_have_unique_stable_indexes() {
+        let toml_data = r#"
+[[hooks]]
+folder = "/"
+event = "file_down_sync_done"
+command = "cmd1"
+
+[[hooks]]
+folder = "/"
+event = "folder_down_sync_done"
+command = "cmd2"
+"#;
+        let hooks = parse_hooks(toml_data).unwrap();
+        assert_eq!(hooks.hooks[0].index, 0);
+        assert_eq!(hooks.hooks[1].index, 1);
+        assert_eq!(hooks.hooks[1].clone().index, 1);
     }
 }

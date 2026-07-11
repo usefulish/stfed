@@ -199,13 +199,18 @@ mod tests {
     use super::*;
 
     /// Build a `file_down_sync_done` hook running the given command for the folder
-    fn test_hook(folder: &NormalizedPath, command: Vec<String>) -> config::FolderHook {
+    fn test_hook(
+        folder: &NormalizedPath,
+        command: Vec<String>,
+        index: usize,
+    ) -> config::FolderHook {
         config::FolderHook {
             folder: folder.clone(),
             event: config::FolderEvent::FileDownSyncDone,
             filter: None,
             command,
             allow_concurrent: None,
+            index,
         }
     }
 
@@ -220,13 +225,14 @@ mod tests {
         let _ = std::fs::remove_file(&marker_filepath);
 
         let hooks = vec![
-            test_hook(&folder, vec!["/nonexistent/hook/command".to_owned()]),
+            test_hook(&folder, vec!["/nonexistent/hook/command".to_owned()], 0),
             test_hook(
                 &folder,
                 vec![
                     "touch".to_owned(),
                     marker_filepath.to_str().unwrap().to_owned(),
                 ],
+                1,
             ),
         ];
         let mut hooks_map: HookMap = HashMap::new();

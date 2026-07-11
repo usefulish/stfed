@@ -4,7 +4,6 @@ use std::{
     collections::HashSet,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    ptr,
     sync::{mpsc, Arc, Mutex},
     time::Duration,
 };
@@ -16,10 +15,9 @@ use crate::config;
 pub(crate) struct FolderHookId(usize);
 
 impl FolderHookId {
-    /// Create unique identifier for hook
+    /// Create unique identifier for hook, from its parse time index
     pub(crate) fn from_hook(hook: &config::FolderHook) -> Self {
-        let val = ptr::from_ref(hook) as usize;
-        Self(val)
+        Self(hook.index)
     }
 }
 
@@ -108,5 +106,31 @@ pub(crate) fn reaper(
                 break;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Hook identity must be identical for clones of the same hook
+    /// (the hook map stores clones), and unique across different hooks
+    #[test]
+    fn hook_id_is_stable_and_unique() {
+        let folder: config::NormalizedPath = Path::new("/").try_into().unwrap();
+        let hook0 = config::FolderHook {
+            folder: folder.clone(),
+            event: config::FolderEvent::FileDownSyncDone,
+            filter: None,
+            command: vec!["cmd".to_owned()],
+            allow_concurrent: None,
+            index: 0,
+        };
+        let hook1 = config::FolderHook {
+            index: 1,
+            ..hook0.clone()
+        };
+        assert!(FolderHookId::from_hook(&hook0) == FolderHookId::from_hook(&hook0.clone()));
+        assert!(FolderHookId::from_hook(&hook0) != FolderHookId::from_hook(&hook1));
     }
 }
