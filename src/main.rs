@@ -6,6 +6,7 @@ use std::{
         HashSet,
     },
     io,
+    process::Child,
     rc::Rc,
     sync::{mpsc, Arc, LazyLock, Mutex},
     thread,
@@ -31,7 +32,73 @@ static CONFLICT_MATCHER: LazyLock<globset::GlobMatcher> = LazyLock::new(|| {
         .compile_matcher()
 });
 
-#[expect(clippy::too_many_lines)]
+/// Map from event kind + folder to the hooks to run
+type HookMap = HashMap<(config::FolderEvent, Rc<NormalizedPath>), Vec<config::FolderHook>>;
+
+/// Run a hook, logging errors instead of propagating them, so that a failing hook
+/// (typo in command path, resource exhaustion...) can not crash the daemon
+fn run_hook(
+    hook: &config::FolderHook,
+    path: Option<&std::path::Path>,
+    folder: &NormalizedPath,
+    reaper_tx: &mpsc::Sender<(hook::FolderHookId, Child)>,
+    running_hooks: &Arc<Mutex<HashSet<hook::FolderHookId>>>,
+) {
+    if let Err(err) = hook::run(hook, path, folder, reaper_tx, running_hooks) {
+        log::error!("Failed to run hook command {:?}: {:#}", hook.command, err);
+    }
+}
+
+/// Dispatch a single event to its matching hooks.
+/// Individual hook run errors are logged and do not interrupt dispatching.
+fn dispatch_event(
+    event: &syncthing::Event,
+    hooks_map: &HookMap,
+    reaper_tx: &mpsc::Sender<(hook::FolderHookId, Child)>,
+    running_hooks: &Arc<Mutex<HashSet<hook::FolderHookId>>>,
+) -> anyhow::Result<()> {
+    match event {
+        syncthing::Event::FileDownSyncDone { path, folder } => {
+            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
+            for hook in hooks_map
+                .get(&(config::FolderEvent::FileDownSyncDone, Rc::clone(&folder)))
+                .unwrap_or(&vec![])
+            {
+                if hook.filter.as_ref().is_none_or(|g| g.is_match(path)) {
+                    run_hook(hook, Some(path), &folder, reaper_tx, running_hooks);
+                }
+            }
+            for hook in hooks_map
+                .get(&(config::FolderEvent::RemoteFileConflict, Rc::clone(&folder)))
+                .unwrap_or(&vec![])
+            {
+                if CONFLICT_MATCHER.is_match(path) {
+                    run_hook(hook, Some(path), &folder, reaper_tx, running_hooks);
+                }
+            }
+        }
+        syncthing::Event::FolderDownSyncDone { folder } => {
+            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
+            for hook in hooks_map
+                .get(&(config::FolderEvent::FolderDownSyncDone, Rc::clone(&folder)))
+                .unwrap_or(&vec![])
+            {
+                run_hook(hook, None, &folder, reaper_tx, running_hooks);
+            }
+        }
+        syncthing::Event::FileConflict { path, folder } => {
+            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
+            for hook in hooks_map
+                .get(&(config::FolderEvent::FileConflict, Rc::clone(&folder)))
+                .unwrap_or(&vec![])
+            {
+                run_hook(hook, Some(path), &folder, reaper_tx, running_hooks);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> anyhow::Result<()> {
     // Init logger
     simple_logger::SimpleLogger::new()
@@ -43,8 +110,7 @@ fn main() -> anyhow::Result<()> {
     let (cfg, hooks) = config::parse().context("Failed to read local config")?;
 
     // Build hook map for fast matching
-    let mut hooks_map: HashMap<(config::FolderEvent, Rc<NormalizedPath>), Vec<config::FolderHook>> =
-        HashMap::new();
+    let mut hooks_map: HookMap = HashMap::new();
     for hook in &hooks.hooks {
         match hooks_map.entry((hook.event.clone(), Rc::new(hook.folder.clone()))) {
             Entry::Occupied(mut e) => {
@@ -99,57 +165,11 @@ fn main() -> anyhow::Result<()> {
                     };
                     log::info!("New event: {:?}", event);
 
-                    // Dispatch event
-                    match event {
-                        syncthing::Event::FileDownSyncDone { path, folder } => {
-                            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
-                            for hook in hooks_map
-                                .get(&(config::FolderEvent::FileDownSyncDone, Rc::clone(&folder)))
-                                .unwrap_or(&vec![])
-                            {
-                                if hook.filter.as_ref().is_none_or(|g| g.is_match(path)) {
-                                    hook::run(
-                                        hook,
-                                        Some(path),
-                                        &folder,
-                                        &reaper_tx,
-                                        &running_hooks,
-                                    )?;
-                                }
-                            }
-                            for hook in hooks_map
-                                .get(&(config::FolderEvent::RemoteFileConflict, Rc::clone(&folder)))
-                                .unwrap_or(&vec![])
-                            {
-                                if CONFLICT_MATCHER.is_match(path) {
-                                    hook::run(
-                                        hook,
-                                        Some(path),
-                                        &folder,
-                                        &reaper_tx,
-                                        &running_hooks,
-                                    )?;
-                                }
-                            }
-                        }
-                        syncthing::Event::FolderDownSyncDone { folder } => {
-                            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
-                            for hook in hooks_map
-                                .get(&(config::FolderEvent::FolderDownSyncDone, Rc::clone(&folder)))
-                                .unwrap_or(&vec![])
-                            {
-                                hook::run(hook, None, &folder, &reaper_tx, &running_hooks)?;
-                            }
-                        }
-                        syncthing::Event::FileConflict { path, folder } => {
-                            let folder: Rc<NormalizedPath> = Rc::new(folder.as_path().try_into()?);
-                            for hook in hooks_map
-                                .get(&(config::FolderEvent::FileConflict, Rc::clone(&folder)))
-                                .unwrap_or(&vec![])
-                            {
-                                hook::run(hook, Some(path), &folder, &reaper_tx, &running_hooks)?;
-                            }
-                        }
+                    // Dispatch event, errors (unresolvable folder path, failing hook...)
+                    // are logged and do not stop the event loop
+                    if let Err(err) = dispatch_event(event, &hooks_map, &reaper_tx, &running_hooks)
+                    {
+                        log::error!("Failed to dispatch event {:?}: {:#}", event, err);
                     }
                 }
             }
@@ -169,5 +189,81 @@ fn main() -> anyhow::Result<()> {
 
         log::info!("Will reconnect in {:?}", RECONNECT_DELAY);
         thread::sleep(RECONNECT_DELAY);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    /// Build a `file_down_sync_done` hook running the given command for the folder
+    fn test_hook(folder: &NormalizedPath, command: Vec<String>) -> config::FolderHook {
+        config::FolderHook {
+            folder: folder.clone(),
+            event: config::FolderEvent::FileDownSyncDone,
+            filter: None,
+            command,
+            allow_concurrent: None,
+        }
+    }
+
+    /// A hook that fails to run must not interrupt event dispatching:
+    /// following hooks still run, and the failed hook is not marked as running forever
+    #[test]
+    fn failing_hook_does_not_interrupt_dispatch() {
+        let folder_path = std::env::temp_dir();
+        let folder: NormalizedPath = folder_path.as_path().try_into().unwrap();
+        let marker_filepath =
+            std::env::temp_dir().join(format!("stfed-test-dispatch-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker_filepath);
+
+        let hooks = vec![
+            test_hook(&folder, vec!["/nonexistent/hook/command".to_owned()]),
+            test_hook(
+                &folder,
+                vec![
+                    "touch".to_owned(),
+                    marker_filepath.to_str().unwrap().to_owned(),
+                ],
+            ),
+        ];
+        let mut hooks_map: HookMap = HashMap::new();
+        hooks_map.insert(
+            (config::FolderEvent::FileDownSyncDone, Rc::new(folder)),
+            hooks,
+        );
+        let running_hooks = Arc::new(Mutex::new(HashSet::new()));
+        let (reaper_tx, reaper_rx) = mpsc::channel();
+
+        let event = syncthing::Event::FileDownSyncDone {
+            path: PathBuf::from("file.txt"),
+            folder: folder_path,
+        };
+        dispatch_event(&event, &hooks_map, &reaper_tx, &running_hooks).unwrap();
+
+        // Only the second hook spawned a process
+        let (_hook_id, mut child) = reaper_rx.try_recv().unwrap();
+        child.wait().unwrap();
+        assert!(reaper_rx.try_recv().is_err());
+        assert!(marker_filepath.is_file());
+        std::fs::remove_file(&marker_filepath).unwrap();
+        // The failed hook has been unmarked as running
+        assert_eq!(running_hooks.lock().unwrap().len(), 1);
+    }
+
+    /// An event folder path that does not resolve locally is an error, not a panic,
+    /// so the caller can log it and keep the event loop running
+    #[test]
+    fn unresolvable_folder_path_is_an_error() {
+        let hooks_map = HookMap::new();
+        let running_hooks = Arc::new(Mutex::new(HashSet::new()));
+        let (reaper_tx, _reaper_rx) = mpsc::channel();
+        let event = syncthing::Event::FileDownSyncDone {
+            path: PathBuf::from("file.txt"),
+            folder: PathBuf::from("/nonexistent/stfed/folder"),
+        };
+        assert!(dispatch_event(&event, &hooks_map, &reaper_tx, &running_hooks).is_err());
     }
 }

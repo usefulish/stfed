@@ -47,14 +47,25 @@ pub(crate) fn run(
             folder
         );
 
-        let child = Command::new(&hook.command[0])
+        let spawn_res = Command::new(&hook.command[0])
             .args(&hook.command[1..])
             .env("STFED_PATH", path.unwrap_or(&PathBuf::from("")))
             .env("STFED_FOLDER", folder)
             .stdin(Stdio::null())
-            .spawn()?;
-
-        reaper_tx.send((hook_id, child))?;
+            .spawn();
+        match spawn_res {
+            Ok(child) => {
+                reaper_tx.send((hook_id, child))?;
+            }
+            Err(err) => {
+                // No process to reap, unmark the hook as running or it could never run again
+                running_hooks
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("Failed to take lock"))?
+                    .remove(&hook_id);
+                return Err(err.into());
+            }
+        }
     } else {
         log::warn!("A process is already running for this hook, and allow_concurrent is set for false, ignoring");
     }
