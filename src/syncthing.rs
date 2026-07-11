@@ -173,6 +173,16 @@ impl Client {
             .and_then(serde_json::Value::as_u64))
     }
 
+    /// Get the local path of a folder id, warning if unknown
+    /// (the server configuration may have changed since the folder map was built)
+    fn folder_path(&self, folder_id: &str) -> Option<&PathBuf> {
+        let path = self.folder_map.get(folder_id);
+        if path.is_none() {
+            log::warn!("Ignoring event for unknown folder id {:?}", folder_id);
+        }
+        path
+    }
+
     /// Get the next batch of events, in chronological order.
     /// No filtering is done at this level.
     fn events(&self, since: u64) -> anyhow::Result<Vec<syncthing_rest::Event>> {
@@ -275,8 +285,7 @@ impl Iterator for FolderEventIterator<'_> {
                     {
                         continue;
                     }
-                    let Some(folder_path) = self.client.folder_map.get(&evt_data.folder) else {
-                        log::warn!("Ignoring event for unknown folder id {:?}", evt_data.folder);
+                    let Some(folder_path) = self.client.folder_path(&evt_data.folder) else {
                         continue;
                     };
                     Some(Ok(Event::FileDownSyncDone {
@@ -302,8 +311,7 @@ impl Iterator for FolderEventIterator<'_> {
                             e.insert(changed);
                         }
                     }
-                    let Some(folder_path) = self.client.folder_map.get(&evt_data.folder) else {
-                        log::warn!("Ignoring event for unknown folder id {:?}", evt_data.folder);
+                    let Some(folder_path) = self.client.folder_path(&evt_data.folder) else {
                         continue;
                     };
                     Some(Ok(Event::FolderDownSyncDone {
@@ -316,11 +324,7 @@ impl Iterator for FolderEventIterator<'_> {
                         && (evt_data.action == "modified")
                         && (evt_data.path.contains(".sync-conflict-"))
                     {
-                        let Some(folder_path) = self.client.folder_map.get(&evt_data.folder) else {
-                            log::warn!(
-                                "Ignoring event for unknown folder id {:?}",
-                                evt_data.folder
-                            );
+                        let Some(folder_path) = self.client.folder_path(&evt_data.folder) else {
                             continue;
                         };
                         Some(Ok(Event::FileConflict {

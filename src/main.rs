@@ -73,6 +73,28 @@ fn normalize_event_folder(
     }
 }
 
+/// Run all hooks registered for an event kind and folder, whose configuration
+/// matches the `hook_matches` predicate
+fn run_hooks_for<F: Fn(&config::FolderHook) -> bool>(
+    hooks_map: &HookMap,
+    event: config::FolderEvent,
+    folder: &Rc<NormalizedPath>,
+    path: Option<&Path>,
+    hook_matches: F,
+    reaper_tx: &mpsc::Sender<(hook::FolderHookId, Child)>,
+    running_hooks: &Arc<Mutex<HashSet<hook::FolderHookId>>>,
+) {
+    for hook in hooks_map
+        .get(&(event, Rc::clone(folder)))
+        .into_iter()
+        .flatten()
+    {
+        if hook_matches(hook) {
+            run_hook(hook, path, folder, reaper_tx, running_hooks);
+        }
+    }
+}
+
 /// Dispatch a single event to its matching hooks.
 /// Individual hook run errors are logged and do not interrupt dispatching.
 fn dispatch_event(
@@ -87,44 +109,52 @@ fn dispatch_event(
             let Some(folder) = normalize_event_folder(folder, unresolved_folders) else {
                 return;
             };
-            for hook in hooks_map
-                .get(&(config::FolderEvent::FileDownSyncDone, Rc::clone(&folder)))
-                .unwrap_or(&vec![])
-            {
-                if hook.filter.as_ref().is_none_or(|g| g.is_match(path)) {
-                    run_hook(hook, Some(path), &folder, reaper_tx, running_hooks);
-                }
-            }
-            for hook in hooks_map
-                .get(&(config::FolderEvent::RemoteFileConflict, Rc::clone(&folder)))
-                .unwrap_or(&vec![])
-            {
-                if CONFLICT_MATCHER.is_match(path) {
-                    run_hook(hook, Some(path), &folder, reaper_tx, running_hooks);
-                }
-            }
+            run_hooks_for(
+                hooks_map,
+                config::FolderEvent::FileDownSyncDone,
+                &folder,
+                Some(path),
+                |hook| hook.filter.as_ref().is_none_or(|g| g.is_match(path)),
+                reaper_tx,
+                running_hooks,
+            );
+            run_hooks_for(
+                hooks_map,
+                config::FolderEvent::RemoteFileConflict,
+                &folder,
+                Some(path),
+                |_| CONFLICT_MATCHER.is_match(path),
+                reaper_tx,
+                running_hooks,
+            );
         }
         syncthing::Event::FolderDownSyncDone { folder } => {
             let Some(folder) = normalize_event_folder(folder, unresolved_folders) else {
                 return;
             };
-            for hook in hooks_map
-                .get(&(config::FolderEvent::FolderDownSyncDone, Rc::clone(&folder)))
-                .unwrap_or(&vec![])
-            {
-                run_hook(hook, None, &folder, reaper_tx, running_hooks);
-            }
+            run_hooks_for(
+                hooks_map,
+                config::FolderEvent::FolderDownSyncDone,
+                &folder,
+                None,
+                |_| true,
+                reaper_tx,
+                running_hooks,
+            );
         }
         syncthing::Event::FileConflict { path, folder } => {
             let Some(folder) = normalize_event_folder(folder, unresolved_folders) else {
                 return;
             };
-            for hook in hooks_map
-                .get(&(config::FolderEvent::FileConflict, Rc::clone(&folder)))
-                .unwrap_or(&vec![])
-            {
-                run_hook(hook, Some(path), &folder, reaper_tx, running_hooks);
-            }
+            run_hooks_for(
+                hooks_map,
+                config::FolderEvent::FileConflict,
+                &folder,
+                Some(path),
+                |_| true,
+                reaper_tx,
+                running_hooks,
+            );
         }
     }
 }
